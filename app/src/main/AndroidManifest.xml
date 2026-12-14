@@ -13,13 +13,13 @@
             android:value="1" />
         <meta-data
             android:name="org.rime.plugin.PLUGIN_ID"
-            android:value="librime-evo" />
+            android:value="${pluginId}" />
         <meta-data
             android:name="org.rime.plugin.SONAME"
             android:value="librime.so" />
         <meta-data
             android:name="org.rime.plugin.LIBRIME_VERSION"
-            android:value="1.17.0" />
+            android:value="${librimeVersion}" />
         <meta-data
             android:name="org.rime.plugin.CHANNEL"
             android:value="${pluginChannel}" />

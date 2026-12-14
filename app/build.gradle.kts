@@ -9,7 +9,15 @@ plugins {
 
 val pluginVersionName = providers.gradleProperty("pluginVersionName").getOrElse("1.0.0")
 val pluginVersionCode = providers.gradleProperty("pluginVersionCode").map(String::toInt).getOrElse(1)
-val nativeAbi = "arm64-v8a"
+val pluginLibrimeVersion = providers.gradleProperty("pluginLibrimeVersion").getOrElse("1.18.0")
+val pluginEngine = providers.gradleProperty("pluginEngine").getOrElse("evo")
+require(pluginEngine in setOf("evo", "zhongzhou")) {
+    "Unsupported pluginEngine: $pluginEngine. Expected evo or zhongzhou."
+}
+val nativeAbi = providers.gradleProperty("pluginAbi").getOrElse("arm64-v8a")
+require(nativeAbi in setOf("arm64-v8a", "x86_64")) {
+    "Unsupported pluginAbi: $nativeAbi. Expected arm64-v8a or x86_64."
+}
 val minSdkVersion = 23
 
 val localProperties = Properties().apply {
@@ -49,11 +57,31 @@ val rimeBuildRoot = providers.gradleProperty("rimeBuildRoot")
     .map { rootProject.file(it).absolutePath }
     .getOrElse(rootProject.layout.projectDirectory.dir(".cxx/rime").asFile.absolutePath)
 
+// CI builds the engine once per engine and ABI and hands the result to the
+// APK packaging step, so the APK never compiles librime a second time. Local
+// builds leave this unset and compile the engine from the newest upstream
+// sources.
+val prebuiltEngineLibrary = providers.gradleProperty("rimePrebuiltLib").orNull
+    ?.takeIf { it.isNotBlank() }
+    ?.let { rootProject.file(it) }
+if (prebuiltEngineLibrary != null && !prebuiltEngineLibrary.isFile) {
+    throw GradleException("rimePrebuiltLib is not a file: $prebuiltEngineLibrary")
+}
+
 abstract class BuildRimeNative @Inject constructor(
     private val execOperations: ExecOperations,
 ) : DefaultTask() {
     @get:Internal
     abstract val sdkDirectory: DirectoryProperty
+
+    @get:Input
+    abstract val abi: Property<String>
+
+    @get:Input
+    abstract val engine: Property<String>
+
+    @get:Input
+    abstract val minSdk: Property<Int>
 
     @get:Input
     abstract val buildArguments: ListProperty<String>
@@ -62,6 +90,11 @@ abstract class BuildRimeNative @Inject constructor(
     @get:PathSensitive(PathSensitivity.NONE)
     abstract val buildScript: RegularFileProperty
 
+    @get:Optional
+    @get:InputFile
+    @get:PathSensitive(PathSensitivity.NONE)
+    abstract val prebuiltLibrary: RegularFileProperty
+
     @get:OutputDirectory
     abstract val outputDirectory: DirectoryProperty
 
@@ -69,15 +102,27 @@ abstract class BuildRimeNative @Inject constructor(
     fun build() {
         val output = outputDirectory.get().asFile
         output.deleteRecursively()
+        val abiName = abi.get()
+        val prebuilt = prebuiltLibrary.orNull?.asFile
+        if (prebuilt != null) {
+            val target = File(output, "$abiName/librime.so")
+            target.parentFile.mkdirs()
+            prebuilt.copyTo(target, overwrite = true)
+            return
+        }
+        val arguments = buildArguments.get()
+        val buildRoot = arguments[2]
         execOperations.exec {
-            commandLine(
-                listOf(
-                    "bash",
-                    buildScript.get().asFile.absolutePath,
-                    sdkDirectory.get().asFile.absolutePath,
-                    output.absolutePath,
-                ) + buildArguments.get(),
-            )
+            environment("ZZE_ENGINE", engine.get())
+            environment("ZZE_ABI", abiName)
+            environment("ZZE_SDK", sdkDirectory.get().asFile.absolutePath)
+            environment("ZZE_NDK_VERSION", arguments[0])
+            environment("ZZE_CMAKE_VERSION", arguments[1])
+            environment("ZZE_BUILD_ROOT", buildRoot)
+            environment("ZZE_BOOST_DIR", File(buildRoot, "boost").absolutePath)
+            environment("ZZE_MIN_SDK", minSdk.get().toString())
+            environment("ZZE_OUTPUT", File(output, "$abiName/librime.so").absolutePath)
+            commandLine("bash", buildScript.get().asFile.absolutePath)
         }
     }
 }
@@ -85,8 +130,14 @@ abstract class BuildRimeNative @Inject constructor(
 val buildRimeNative = tasks.register<BuildRimeNative>("buildRimeNative") {
     // SDK and NDK contents are supplied by the selected toolchain installation.
     sdkDirectory.set(androidComponents.sdkComponents.sdkDirectory)
-    buildScript.set(rootProject.layout.projectDirectory.file("lib/build-android.sh"))
-    buildArguments.set(listOf(ndkVersionName, cmakeVersion, minSdkVersion.toString(), rimeBuildRoot, nativeAbi))
+    abi.set(nativeAbi)
+    engine.set(pluginEngine)
+    minSdk.set(minSdkVersion)
+    buildScript.set(rootProject.layout.projectDirectory.file("lib/build-engine.sh"))
+    buildArguments.set(listOf(ndkVersionName, cmakeVersion, rimeBuildRoot))
+    if (prebuiltEngineLibrary != null) {
+        prebuiltLibrary.set(prebuiltEngineLibrary)
+    }
     outputDirectory.set(layout.buildDirectory.dir("generated/rimeJniLibs"))
     inputs.files(rootProject.fileTree("lib") { exclude("**/.git") })
         .withPathSensitivity(PathSensitivity.RELATIVE)
@@ -99,13 +150,19 @@ android {
     ndkVersion = ndkVersionName
 
     defaultConfig {
-        applicationId = "org.rime.plugin.evo"
+        applicationId = "org.rime.plugin.$pluginEngine"
         minSdk = minSdkVersion
         targetSdk = 36
         versionCode = pluginVersionCode
         ndk.abiFilters.add(nativeAbi)
         versionName = pluginVersionName
+        manifestPlaceholders["librimeVersion"] = pluginLibrimeVersion
+        manifestPlaceholders["pluginId"] = "librime-$pluginEngine"
     }
+
+    // Engine-specific app name and info screen text; everything else stays in
+    // src/main.
+    sourceSets.getByName("main").res.directories.add("src/$pluginEngine/res")
 
     signingConfigs {
         if (hasReleaseSigning) {
@@ -159,5 +216,5 @@ androidComponents {
 }
 
 base {
-    archivesName.set("librime-evo-$pluginVersionName")
+    archivesName.set("librime-$pluginEngine-$pluginVersionName")
 }

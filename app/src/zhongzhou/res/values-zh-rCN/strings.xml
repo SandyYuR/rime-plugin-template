@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Librime Zhongzhou 外置引擎</string>
+    <string name="plugin_title">Librime Zhongzhou 外置引擎</string>
+    <string name="plugin_description">此应用为支持外部原生后端的 Rime 前端提供 Librime Zhongzhou 引擎。在前端中切换选择使用。</string>
+</resources>

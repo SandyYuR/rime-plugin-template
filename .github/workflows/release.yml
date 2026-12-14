@@ -1,0 +1,263 @@
+name: Publish Engines and APK
+
+# One manual run builds both engines for both Android ABIs. Each of the four
+# parallel jobs builds its engine librime.so, packages the plugin APK around
+# that same library and signs it, so the release ships one APK and one .so per
+# engine and ABI. Every engine source, plugin and helper dependency is fetched
+# from its upstream default branch during the run, so a run always ships the
+# newest code.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: write
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CMAKE_VERSION: "3.31.6"
+  BUILD_TOOLS_VERSION: "36.0.0"
+  PLATFORM_VERSION: "36"
+  CMAKE_BUILD_PARALLEL_LEVEL: "4"
+
+concurrency:
+  group: publish-engines-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Check release configuration
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Validate secrets and compute the version
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
+          KEY_STORE_PASSWORD: ${{ secrets.KEY_STORE_PASSWORD }}
+          ALIAS: ${{ secrets.ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          for name in SIGNING_KEY KEY_STORE_PASSWORD ALIAS KEY_PASSWORD; do
+            if [ -z "${!name}" ]; then
+              echo "::error::Set the $name repository secret."
+              exit 1
+            fi
+          done
+          started_at=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq '.created_at')
+          release_date=$(TZ=Asia/Shanghai date --date="$started_at" +%Y.%m.%d)
+          version="$release_date.$GITHUB_RUN_NUMBER"
+          if gh release view "v$version" > /dev/null 2>&1; then
+            echo "::error::Release v$version already exists."
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Publishing v$version"
+
+  build:
+    name: ${{ matrix.engine }} ${{ matrix.abi }}
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { engine: evo, abi: arm64-v8a, ndk: "28.2.13676358" }
+          - { engine: evo, abi: x86_64, ndk: "28.2.13676358" }
+          - { engine: zhongzhou, abi: arm64-v8a, ndk: "28.0.13004108" }
+          - { engine: zhongzhou, abi: x86_64, ndk: "28.0.13004108" }
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: false
+          persist-credentials: false
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: android-actions/setup-android@v4
+        with:
+          packages: ""
+
+      - name: Install NDK, CMake and build tools
+        run: |
+          set -euo pipefail
+          sdkmanager --licenses < <(yes) > /dev/null
+          sdkmanager --install "ndk;${{ matrix.ndk }}" "cmake;$CMAKE_VERSION" "build-tools;$BUILD_TOOLS_VERSION" "platforms;android-$PLATFORM_VERSION" > /dev/null
+
+      - name: Restore Boost headers
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/zz-boost
+          key: boost-headers-1.92.0
+
+      - name: Build the ${{ matrix.engine }} engine
+        env:
+          ZZE_ENGINE: ${{ matrix.engine }}
+          ZZE_ABI: ${{ matrix.abi }}
+          ZZE_NDK_VERSION: ${{ matrix.ndk }}
+        run: |
+          set -euo pipefail
+          export ZZE_SDK="$ANDROID_HOME"
+          export ZZE_CMAKE_VERSION="$CMAKE_VERSION"
+          export ZZE_BUILD_ROOT="$RUNNER_TEMP/build-${ZZE_ENGINE}-${ZZE_ABI}"
+          export ZZE_BOOST_DIR="$RUNNER_TEMP/zz-boost"
+          export ZZE_OUTPUT="$RUNNER_TEMP/engine-out/librime.so"
+          bash lib/build-engine.sh
+
+      - name: Package the ${{ matrix.engine }} engine
+        env:
+          ZZE_ENGINE: ${{ matrix.engine }}
+          ZZE_ABI: ${{ matrix.abi }}
+          ZZE_NDK_VERSION: ${{ matrix.ndk }}
+        run: |
+          set -euo pipefail
+          export ZZE_CMAKE_VERSION="$CMAKE_VERSION"
+          export ZZE_BUILD_ROOT="$RUNNER_TEMP/build-${ZZE_ENGINE}-${ZZE_ABI}"
+          export ZZE_LIBRARY="$RUNNER_TEMP/engine-out/librime.so"
+          export ZZE_PACKAGE="$RUNNER_TEMP/package"
+          bash lib/pack-engine.sh
+          cd "$ZZE_PACKAGE"
+          sha256sum -c SHA256SUMS
+          {
+            echo "### ${{ matrix.engine }} ${{ matrix.abi }}"
+            echo
+            python3 -c 'import sys; print(chr(96) * 3 + "json"); print(open(sys.argv[1]).read().strip()); print(chr(96) * 3)' engine-manifest.json
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: engine-${{ matrix.engine }}-${{ matrix.abi }}
+          path: ${{ runner.temp }}/package
+          retention-days: 90
+
+      - name: Write local.properties
+        run: |
+          set -euo pipefail
+          printf 'sdk.dir=%s\n' "$ANDROID_SDK_ROOT" > local.properties
+          printf 'rime.ndkVersion=%s\n' "${{ matrix.ndk }}" >> local.properties
+          printf 'rime.cmakeVersion=%s\n' "$CMAKE_VERSION" >> local.properties
+          printf 'rime.buildToolsVersion=%s\n' "$BUILD_TOOLS_VERSION" >> local.properties
+
+      - uses: gradle/actions/setup-gradle@v6
+
+      - name: Build the plugin APK
+        env:
+          ENGINE: ${{ matrix.engine }}
+          ABI: ${{ matrix.abi }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          engines=("$RUNNER_TEMP"/package/librime-*"-$ABI.so")
+          if [ "${#engines[@]}" -ne 1 ]; then
+            echo "::error::Expected one engine library, got ${#engines[@]}."
+            exit 1
+          fi
+          librime_version=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["librime_version"])' "$RUNNER_TEMP/package/engine-manifest.json")
+          ./gradlew :app:assembleRelease --no-daemon \
+            -PpluginEngine="$ENGINE" \
+            -PpluginAbi="$ABI" \
+            -PpluginVersionName="$VERSION" \
+            -PpluginVersionCode="$GITHUB_RUN_NUMBER" \
+            -PpluginLibrimeVersion="$librime_version" \
+            -PrimePrebuiltLib="${engines[0]}"
+          apks=(app/build/outputs/apk/release/*.apk)
+          if [ "${#apks[@]}" -ne 1 ]; then
+            echo "::error::Expected one APK, got ${#apks[@]}."
+            exit 1
+          fi
+          cp "${apks[0]}" "$RUNNER_TEMP/unsigned.apk"
+          echo "Built the $ENGINE APK for $ABI with librime $librime_version"
+
+      - name: Sign and verify the APK
+        env:
+          ENGINE: ${{ matrix.engine }}
+          ABI: ${{ matrix.abi }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
+          KEY_STORE_PASSWORD: ${{ secrets.KEY_STORE_PASSWORD }}
+          ALIAS: ${{ secrets.ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          keystore=$(mktemp "$RUNNER_TEMP/keystore.XXXXXX")
+          trap 'rm -f "$keystore"' EXIT
+          printf '%s' "$SIGNING_KEY" | base64 -d > "$keystore"
+          tools="$ANDROID_SDK_ROOT/build-tools/$BUILD_TOOLS_VERSION"
+          mkdir -p dist
+          output="dist/librime-$ENGINE-v$VERSION-$ABI.apk"
+          "$tools/zipalign" -f -P 16 4 "$RUNNER_TEMP/unsigned.apk" "$RUNNER_TEMP/aligned.apk"
+          "$tools/apksigner" sign --ks "$keystore" --ks-key-alias "$ALIAS" --ks-pass env:KEY_STORE_PASSWORD --key-pass env:KEY_PASSWORD --out "$output" "$RUNNER_TEMP/aligned.apk"
+          "$tools/apksigner" verify --verbose --print-certs "$output"
+          badging=$("$tools/aapt" dump badging "$output")
+          printf '%s\n' "$badging" | grep -F "package: name='org.rime.plugin.$ENGINE'" > /dev/null
+          printf '%s\n' "$badging" | grep -F "versionName='$VERSION'" > /dev/null
+          printf '%s\n' "$badging" | grep -Fx "native-code: '$ABI'" > /dev/null
+          python3 lib/verify-apk.py "$output" "$ABI"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apk-${{ matrix.engine }}-${{ matrix.abi }}
+          path: dist/*.apk
+          retention-days: 90
+
+  release:
+    name: Publish the release
+    needs:
+      - prepare
+      - build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: false
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Assemble the release assets
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist notes
+          for engine in evo zhongzhou; do
+            for abi in arm64-v8a x86_64; do
+              cp "artifacts/apk-$engine-$abi/librime-$engine-v$VERSION-$abi.apk" dist/
+              package="artifacts/engine-$engine-$abi"
+              mapfile -t libraries < <(compgen -G "$package/librime-*-$abi.so" || true)
+              if [ "${#libraries[@]}" -ne 1 ]; then
+                echo "::error::Unexpected engine payload in $package."
+                exit 1
+              fi
+              commit=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["librime_commit"][:8])' "$package/engine-manifest.json")
+              cp "${libraries[0]}" "dist/librime-$engine-$commit-$abi.so"
+            done
+          done
+          ls -l dist
+          python3 lib/release-notes.py artifacts "$VERSION" > notes/RELEASE.md
+          cat notes/RELEASE.md
+
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          gh release create "v$VERSION" dist/* --target "$GITHUB_SHA" --title "Librime Evo 与 Zhongzhou 引擎 v$VERSION" --notes-file notes/RELEASE.md
