@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Librime Zhongzhou</string>
+    <string name="plugin_title">Librime Zhongzhou</string>
+    <string name="plugin_description">This app provides the Librime Zhongzhou backend for Rime frontends that support external native backends. Switch to it in your frontend.</string>
+</resources>

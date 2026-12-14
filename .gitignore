@@ -6,7 +6,9 @@ app/.cxx/
 local.properties
 *.iml
 .idea/
-boost_1_89_0.tar.gz
+boost_*.tar.gz
+boost-*.tar.xz
+__pycache__/
 keystore.properties
 *.jks
 *.keystore
